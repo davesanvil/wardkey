@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a defect in wardkey airlock, mcp_name_doctor, or ssh_env_guard
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not paste real tokens, private IPs, or sensitive security disclosures in public issues.
+        For security vulnerabilities, follow `SECURITY.md`.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - wardkey.airlock
+        - wardkey.mcp_name_doctor
+        - scripts/ssh_env_guard.sh
+        - CI / packaging
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the unexpected behavior and expected fail-closed outcome.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal sanitized commands or config fixture (use RFC 5737 doc IPs such as 192.0.2.10).
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Python version and OS
+      placeholder: "Python 3.12 on Ubuntu 24.04"
+    validations:
+      required: true

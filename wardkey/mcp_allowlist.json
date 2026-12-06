@@ -1,0 +1,26 @@
+{
+  "defaultDecision": "deny",
+  "enforceReadOnlyAnnotations": true,
+  "pinnedCloudActor": "mcp:wardkey:remote-agent",
+  "maxMessageChars": 4000,
+  "allowedA2ARecipients": [
+    "main"
+  ],
+  "hardDenyPatterns": [
+    "shell",
+    "exec",
+    "delete",
+    "destroy",
+    "restart",
+    "reboot",
+    "firewall",
+    "deploy"
+  ],
+  "allowedTools": {
+    "status_check": {
+      "mode": "read_only",
+      "requireReadOnlyHint": true,
+      "requireNonDestructive": true
+    }
+  }
+}

@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to `wardkey` are documented in this file.
+
+## [0.1.0] - 2026-12-05
+
+### Added
+- **Streamable-HTTP MCP Airlock** (`wardkey/airlock.py`):
+  - Constant-time dual-layer authentication supporting Cloudflare Access Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`), Pangolin Zero-Trust tokens (`X-Pangolin-Token-Id` / `X-Pangolin-Token-Secret`), `Authorization: Bearer`, and optional timestamped HMAC-SHA256 replay-window signatures (`X-Wardkey-Signature`).
+  - Fail-closed MCP 2026-07-28 tool and annotation gate (`readOnlyHint=true`, `destructiveHint=false`, `hardDenyPatterns`, JSON-RPC batch array rejection, and `O_NOFOLLOW` allowlist loading).
+  - Recursive egress scrubber redacting 1Password (`ops_*`, `A3-*`), Tailscale (`tskey-*` and `100.64/10` RFC 6598 CGNAT), RFC1918 private LAN IPs, GitHub tokens, API keys, and sensitive JSON fields.
+- **64-Char MCP Tool-Name Doctor** (`wardkey/mcp_name_doctor.py`):
+  - `O_NOFOLLOW` plugin and `mcp_config.json` scanner catching `mcp_<plugin>_<server>_<tool>` identifiers exceeding the 64-character `^[a-zA-Z0-9_-]{1,64}$` registration limit with deterministic collision-free slug suggestions.
+- **Non-TTY SSH Environment Guard** (`scripts/ssh_env_guard.sh`):
+  - Login shell guard preventing interactive banners and TUIs from corrupting non-interactive SSH environment resolution (`ANTIGRAVITY_RESOLVING_ENVIRONMENT=1`, `TERM=dumb`, or non-interactive shells).
+- Comprehensive stdlib test suite (`tests/test_wardkey.py`) with live ephemeral `AirlockAsyncServer` + mock upstream MCP tests, `mypy --strict` typing, and zero-dependency CI workflows.
