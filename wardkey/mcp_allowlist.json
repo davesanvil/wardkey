@@ -1,4 +1,5 @@
 {
+  "policyName": "wardkey-default",
   "defaultDecision": "deny",
   "enforceReadOnlyAnnotations": true,
   "pinnedCloudActor": "mcp:wardkey:remote-agent",

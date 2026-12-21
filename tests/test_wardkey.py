@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -218,6 +220,14 @@ class WardkeySmokeAndUnitTests(unittest.TestCase):
         self.assertIn("[REDACTED:LAN_IP]", rendered)
         self.assertIn("[REDACTED:SECRET]", rendered)
         self.assertIn(DOC_IP, rendered)
+
+    def test_check_config_reports_bundled_policy_name(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(airlock.main(["--check-config"]), 0)
+        summary = json.loads(output.getvalue())
+        self.assertEqual(summary["policy"], "wardkey-default")
+        self.assertEqual(summary["defaultDecision"], "deny")
 
     def test_load_allowlist_nofollow_rejects_symlinks_and_non_deny_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
