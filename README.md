@@ -16,4 +16,4 @@ python3 -B -m unittest discover -s tests -v
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+This revision is source-available under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE), not MIT. Earlier copies distributed under MIT remain under their original terms.
