@@ -15,3 +15,6 @@ dependencies = []
 [project.scripts]
 wardkey-airlock = "wardkey.airlock:main"
 wardkey-mcp-doctor = "wardkey.mcp_name_doctor:main"
+
+[tool.setuptools.package-data]
+wardkey = ["mcp_allowlist.json"]
