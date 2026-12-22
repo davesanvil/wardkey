@@ -29,7 +29,7 @@ The server behind this airlock offers three tools. The policy allows one.
 pip install git+https://github.com/davesanvil/wardkey
 ```
 
-Write a policy. The one in the package allows no methods, so the airlock stays shut until you do.
+Write a policy. The one in the package allows a single tool, `status_check`, so yours has to name the tools you want.
 
 ```json
 {
@@ -62,6 +62,39 @@ For a Pangolin tunnel, add `--ingress-mode pangolin` and set `PANGOLIN_TOKEN_ID`
 3. **Tool.** On your list, and marked `readOnlyHint: true` and `destructiveHint: false` by the server. A missing hint counts as unsafe.
 4. **Answer.** Common token formats and private IPv4 addresses are redacted on the way out.
 
+## Airlock policy
+
+Start with the [bundled policy](wardkey/mcp_allowlist.json). Check your copy
+with `wardkey-airlock --allowlist policy.json --check-config`. Use trusted HTTP(S)
+endpoints only, including for the doctor's optional live probe. Requests go
+directly to the configured URL without environment proxies or redirects.
+
+- Set `defaultDecision` to `deny`. The `allowedJsonRpcMethods` string list enables
+  only the named methods. The default handles `ping` and `notifications/initialized`
+  locally, filters `tools/list` and `tools/call`, and forwards `initialize`.
+  No other method passes through automatically.
+- For `resources/read`, explicitly add that method **and** list literal URI
+  prefixes in `allowedResourceUris` (e.g. `docs://public/`). Include the trailing
+  slash to delimit a subtree. Use simple paths without escapes, parent segments,
+  query strings or fragments. Resource listing is unsupported.
+- `allowedTools` maps exact names to rules. `hardDenyPatterns` are case-insensitive
+  substrings that take priority. Only `status_check` is bundled. Read-only tools
+  require explicit `readOnlyHint: true` and `destructiveHint: false`. A call
+  requires a fresh unambiguous entry on the first upstream list page.
+- `allowedArgs` is an optional list of accepted argument names. For
+  `mode: bounded_a2a_write`, pass only flat strings; each is scrubbed and
+  bounded by `maxMessageChars`. Explicitly set `requireReadOnlyHint: false` for
+  writes; destructive tools are still denied. The default write argument set
+  is empty except for `board_post` (actor, to, message, idempotency_key).
+  The server sets the actor from `pinnedCloudActor` and restricts post recipients
+  to `allowedA2ARecipients`. `maxRequestBytes` caps the entire request body.
+- Bind to loopback behind trusted TLS ingress. Invalid credentials receive the
+  same HTTP 401; policy refusals are 403. The listener admits 64 active handlers
+  with a ten-second deadline. Optional v1 HMAC uses the bearer token to sign
+  timestamp and body and accepts 300 seconds of clock skew. It is **not**
+  independent authentication or replay protection; it does not bind method
+  or path, and repeated valid messages can be accepted.
+
 ## Also in the box
 
 **`wardkey-mcp-doctor`** finds MCP tool names that are too long to register. Antigravity CLI builds them as
@@ -74,11 +107,12 @@ length 72 exceeds 64-char limit -> fix: set serverKey='ios'
 
 **[`ssh_env_guard.sh`](scripts/ssh_env_guard.sh)** keeps login banners from breaking tools that read your
 environment over SSH. Paste its lines near the top of your `.bashrc` or `.zshrc`, below any exports those
-tools need: a non-interactive shell stops reading there.
+tools need: a non-interactive shell stops reading there. Don't source it as a separate file: that only
+returns from the snippet.
 
 ## Limits
 
-- Redaction is best effort. It matches known patterns and is not a data-loss boundary, so don't expose a tool whose answers you couldn't afford to leak.
+- Redaction is **best-effort pattern matching, not a DLP boundary**. Only expose trusted tools whose unredacted results the caller may receive.
 - It handles plain JSON responses. Event streams and MCP sessions are not supported.
 - `readOnlyHint` is a hint from the server behind it, not a security boundary. Only list tools you have checked yourself.
 

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wardkey"
 version = "0.1.0"
-description = "Zero-dependency Streamable-HTTP MCP airlock, egress secret scrubber, and 64-char tool-name doctor."
+description = "Zero-dependency JSON-response MCP airlock, egress secret scrubber, and 64-char tool-name doctor."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "LicenseRef-MITNC-1.0"

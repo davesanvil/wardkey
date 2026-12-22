@@ -17,6 +17,14 @@
     "firewall",
     "deploy"
   ],
+  "allowedJsonRpcMethods": [
+    "initialize",
+    "notifications/initialized",
+    "ping",
+    "tools/list",
+    "tools/call"
+  ],
+  "allowedResourceUris": [],
   "allowedTools": {
     "status_check": {
       "mode": "read_only",

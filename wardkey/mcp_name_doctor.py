@@ -24,10 +24,11 @@ import re
 import stat
 import sys
 import urllib.error
-import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+from wardkey._http import post
 
 AGY_TOOL_REGEX = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 AGY_MAX_TOOL_LEN = 64
@@ -248,9 +249,7 @@ def probe_live_mcp_tools(
             if not v.startswith("$"):
                 req_headers[k] = v
 
-    req = urllib.request.Request(server_url, data=payload, headers=req_headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        body = resp.read(MAX_JSON_BYTES).decode("utf-8")
+    body = post(server_url, payload, req_headers, timeout_sec, MAX_JSON_BYTES).decode("utf-8")
 
     # Handle plain JSON or SSE `data: {...}` framing
     json_text = body.strip()

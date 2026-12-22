@@ -1,30 +1,9 @@
 #!/usr/bin/env python3
-"""Upstream MCP Cloud Airlock — Zero-Trust Streamable-HTTP MCP Proxy for Cloud Remote Agents.
+"""JSON-response MCP airlock. No SSE or session support.
 
-Designed to sit on `edge-host` (`127.0.0.1:8094` -> upstream Upstream MCP `127.0.0.1:8080`)
-behind **Cloudflare Tunnel + Cloudflare Access Service Tokens** (or **Pangolin**
-`fosrl/pangolin` Newt zero-trust tunnel).
-
-Security invariants (Ponytail + MCP 2026-07-28 fail-closed proxy):
-1. Constant-time dual-layer authentication:
-   - Ingress Zero-Trust token (`CF-Access-Client-Id` + `CF-Access-Client-Secret`,
-     or `X-Pangolin-Token-Id` + `X-Pangolin-Token-Secret`)
-   - Application-layer `Authorization: Bearer <secret>` (plus optional timestamped
-     HMAC-SHA256 `X-Wardkey-Signature: v1=<ts>:<hex>` replay-window verification)
-   All secret comparisons hash both sides with SHA-256 before `hmac.compare_digest`
-   so neither prefix nor secret length leaks via timing.
-2. Fail-closed MCP 2026-07-28 tool & annotation gate (`mcp_allowlist.json`):
-   - Rejects JSON-RPC batch arrays and unknown RPC methods.
-   - Enforces MCP 2026-07-28 default annotation rule: omitted `annotations` default
-     to `readOnlyHint=False, destructiveHint=True` -> BLOCKED.
-   - Blocks all host shell, firewall/VPN, physical IoT/microgrid/printer/lock,
-     and privileged mutation tools by default.
-   - Pins `board_post` / `board_ack` caller attribution to `mcp:wardkey:remote-agent`
-     and bounds recipient + payload size.
-3. Recursive Egress Scrubber:
-   - Redacts 1Password (`ops_*`, `A3-*`), Tailscale (`tskey-*` & `100.64/10` IPs),
-     RFC1918 LAN IPs (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`), GitHub PATs,
-     Cloudflare/API keys, and `.env` secrets before any byte leaves the host.
+The allowlist and fresh tool annotations control access. Egress filtering is
+best-effort pattern redaction, not a DLP boundary. Optional v1 signatures
+check body and timestamp with the bearer, not uniqueness or request routing.
 """
 
 from __future__ import annotations
@@ -33,6 +12,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -40,10 +20,11 @@ import stat
 import sys
 import time
 import urllib.error
-import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+from wardkey._http import post
 
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_BIND_PORT = 8094
@@ -55,57 +36,77 @@ HMAC_CLOCK_SKEW_SECONDS = 300
 # Egress scrubbing patterns (compiled once at import time)
 _SCRUB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     # 1Password Service Account tokens (`ops_...`) & Secret Keys (`A3-XXXXXX-...`)
-    (re.compile(r"\bops_[A-Za-z0-9+/=_-]{16,}\b"), "[REDACTED:1PASSWORD_SA]"),
-    (re.compile(r"\bA3-[A-Z0-9]{6}-[A-Z0-9-]{11,}\b"), "[REDACTED:1PASSWORD_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])ops_[A-Za-z0-9+/=_-]{16,}"), "[REDACTED:1PASSWORD_SA]"),
+    (re.compile(r"(?<![A-Za-z0-9])A3-[A-Z0-9]{6}-[A-Z0-9-]{11,}"), "[REDACTED:1PASSWORD_KEY]"),
     # Tailscale auth/API/OAuth keys & 100.64.x.x/10 CGNAT addresses
     (
-        re.compile(r"\btskey-(?:auth|api|client|webhook)-[A-Za-z0-9_-]{8,}\b"),
+        re.compile(r"(?<![A-Za-z0-9])tskey-(?:auth|api|client|oauth|webhook)-[A-Za-z0-9_-]{8,}"),
         "[REDACTED:TAILSCALE_KEY]",
     ),
-    (
-        re.compile(
-            r"(?<![0-9.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])"
-        ),
-        "[REDACTED:TAILSCALE_IP]",
-    ),
-    # RFC1918 private LAN addresses (192.168.0.0/16)
-    (
-        re.compile(
-            r"(?<![0-9.])192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])"
-        ),
-        "[REDACTED:LAN_IP]",
-    ),
-    (
-        re.compile(
-            r"(?<![0-9.])10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])"
-        ),
-        "[REDACTED:LAN_IP]",
-    ),
-    (
-        re.compile(
-            r"(?<![0-9.])172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])"
-        ),
-        "[REDACTED:LAN_IP]",
-    ),
     # GitHub tokens & PATs
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED:GITHUB_TOKEN]"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED:GITHUB_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"), "[REDACTED:GITHUB_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED:GITHUB_TOKEN]"),
     # LLM / Cloud provider keys
-    (re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{18,}\b"), "[REDACTED:API_KEY]"),
-    (re.compile(r"\bxai-[A-Za-z0-9_-]{18,}\b"), "[REDACTED:API_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{18,}"), "[REDACTED:API_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{18,}"), "[REDACTED:API_KEY]"),
     # Authorization Bearer tokens in logs/headers (ignoring ${ENV_VAR} & [REDACTED:...])
     (
-        re.compile(r"(?i)\bBearer\s+(?!\$\{[A-Z0-9_]+\}|\[REDACTED:)[A-Za-z0-9._~+/=-]{16,}"),
+        re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+(?!\$\{[A-Z0-9_]+\}|\[REDACTED:)[A-Za-z0-9._~+/=-]{16,}"),
         "Bearer [REDACTED:TOKEN]",
     ),
-    # Generic key=value / JSON secret assignments (ignoring ${ENV_VAR}, <placeholder>, & [REDACTED:...])
-    (
-        re.compile(
-            r"(?i)(\"?\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|cloudflare[_-]?token|password|passwd)\b\"?\s*[:=]\s*\"?)(?!\$\{[A-Z0-9_]+\}|<[A-Za-z0-9_./-]+>|\[REDACTED:)([^\"'\s,}]{8,})"
-        ),
-        r"\1[REDACTED:SECRET]",
-    ),
+    (re.compile(r"(?<![A-Za-z0-9])AKIA[A-Z0-9]{16}"), "[REDACTED:AWS]"),
+    (re.compile(r"(?<![A-Za-z0-9])xoxb-[A-Za-z0-9-]+"), "[REDACTED:SLACK]"),
+    (re.compile(r"(?<![A-Za-z0-9])eyJ[\w-]*\.[\w-]+\.[\w-]*"), "[REDACTED:JWT]"),
 )
+
+_SECRET = r"(?:pass(?:word|wd)?|secret|token|api[_.-]?key|private[_.-]?key|credential)"
+_SECRET_KEY = re.compile(_SECRET, re.I)
+_ASSIGN = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9])(?:client|access|cloudflare)?[_-]?{_SECRET}(?:[_-]?key)?["']?\s*[:=]\s*"""
+)
+_PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
+_V4 = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?!\d)(?!\.\d)")
+_V6 = re.compile(r"(?<![a-fA-F0-9:])[a-fA-F0-9]{0,4}:[a-fA-F0-9:.]{1,44}")
+_ULA = ipaddress.IPv6Network("fc00::/7")
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+_LAN = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def _address(match: re.Match[str]) -> str:
+    token = match[0].rstrip(".")
+    try:
+        addr = ipaddress.ip_address(token)
+    except ValueError:
+        return match[0]
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr in _CGNAT:
+            return "[REDACTED:TAILSCALE_IP]" + match[0][len(token):]
+        private = any(addr in net for net in _LAN)
+    else:
+        private = addr.ipv4_mapped is not None or addr in _ULA
+    if private or addr.is_loopback or addr.is_link_local:
+        return "[REDACTED:LAN_IP]" + match[0][len(token):]
+    return match[0]
+
+
+def _redact_fields(text: str) -> str:
+    parts: list[str] = []
+    start = 0
+    while match := _ASSIGN.search(text, start):
+        i = match.end()
+        parts.append(text[start:i])
+        quote = text[i:i + 1]
+        if quote in ('"', "'"):
+            i += 1
+            while i < len(text) and text[i] != quote:
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+        else:
+            while i < len(text) and text[i] not in ",;}" and not text[i].isspace():
+                i += 1
+        parts.append("[REDACTED:SECRET]")
+        start = i
+    return "".join(parts) + text[start:]
 
 
 def constant_time_equals(provided: str | None, expected: str | None) -> bool:
@@ -131,18 +132,18 @@ def verify_request_hmac(
     raw_body: bytes,
     now_epoch: float | None = None,
 ) -> tuple[bool, str]:
-    """Verify `v1=<unix_ts>:<hex_hmac_sha256>` within ±300s replay window."""
+    """Verify `v1=<unix_ts>:<hex_hmac_sha256>` within ±300s clock skew (does not prevent replay)."""
     if not signature_header.startswith("v1="):
         return False, "malformed X-Wardkey-Signature prefix"
     rest = signature_header[3:]
     ts_str, sep, provided_hex = rest.partition(":")
-    if not sep or not ts_str.isdigit() or len(provided_hex) != 64:
+    if not sep or not re.fullmatch("[0-9]{1,12}", ts_str) or not re.fullmatch("[a-fA-F0-9]{64}", provided_hex):
         return False, "malformed X-Wardkey-Signature timestamp/digest"
 
     now = now_epoch if now_epoch is not None else time.time()
     ts_val = int(ts_str)
     if abs(now - ts_val) > HMAC_CLOCK_SKEW_SECONDS:
-        return False, "X-Wardkey-Signature outside 300s replay window"
+        return False, "Signature timestamp outside 300s clock skew (possible replay)"
 
     expected_hex = compute_request_hmac(secret, ts_str, raw_body)
     if not hmac.compare_digest(provided_hex.lower(), expected_hex.lower()):
@@ -151,10 +152,22 @@ def verify_request_hmac(
 
 
 def scrub_egress_text(text: str) -> str:
-    scrubbed = text
+    parts: list[str] = []
+    start = 0
+    inside = False
+    for marker in _PEM.finditer(text):
+        if not inside and marker[1] == "BEGIN":
+            parts.extend((text[start:marker.start()], "[REDACTED:PEM]"))
+            inside = True
+        elif inside and marker[1] == "END":
+            start = marker.end()
+            inside = False
+    if not inside:
+        parts.append(text[start:])
+    scrubbed = _redact_fields("".join(parts))
     for pattern, replacement in _SCRUB_RULES:
         scrubbed = pattern.sub(replacement, scrubbed)
-    return scrubbed
+    return _V4.sub(_address, _V6.sub(_address, scrubbed))
 
 
 def scrub_egress(value: Any) -> Any:
@@ -168,10 +181,7 @@ def scrub_egress(value: Any) -> Any:
         for k, v in value.items():
             key_str = str(k)
             scrubbed_key = scrub_egress_text(key_str)
-            if re.search(
-                r"(?i)^(?:client_secret|api_key|private_key|auth_token|cf_access_client_secret)$",
-                key_str,
-            ):
+            if _SECRET_KEY.search(key_str):
                 cleaned[scrubbed_key] = "[REDACTED:SECRET]"
             else:
                 cleaned[scrubbed_key] = scrub_egress(v)
@@ -201,7 +211,27 @@ def load_allowlist_nofollow(path: Path) -> dict[str, Any]:
         raise ValueError("allowlist MUST be a JSON object with defaultDecision == 'deny'")
     if not isinstance(cfg.get("allowedTools"), dict):
         raise ValueError("allowlist missing 'allowedTools' map")
+    for key in ("allowedJsonRpcMethods", "allowedResourceUris", "allowedA2ARecipients", "hardDenyPatterns"):
+        _string_list(cfg, key)
+    for key in ("maxMessageChars", "maxRequestBytes"):
+        if key in cfg and (type(cfg[key]) is not int or cfg[key] <= 0):
+            raise ValueError(f"invalid {key}")
+    if cfg.get("enforceReadOnlyAnnotations", True) is not True:
+        raise ValueError("annotation enforcement is required")
+    for rule in cfg["allowedTools"].values():
+        if not isinstance(rule, dict) or rule.get("mode", "read_only") not in ("read_only", "bounded_a2a_write"):
+            raise ValueError("invalid tool rule")
+        _string_list(rule, "allowedArgs")
+        if rule.get("requireNonDestructive", True) is not True or type(rule.get("requireReadOnlyHint", True)) is not bool:
+            raise ValueError("invalid annotation policy")
     return cfg
+
+
+def _string_list(obj: Mapping[str, Any], key: str) -> list[str]:
+    items = obj.get(key, [])
+    if not isinstance(items, list) or any(not isinstance(x, str) or not x.strip() for x in items):
+        raise ValueError(f"invalid {key}")
+    return items
 
 
 @dataclass
@@ -216,18 +246,9 @@ class AirlockConfig:
     ingress_mode: str = "cloudflare"  # "cloudflare" | "pangolin" | "either"
     require_hmac_signature: bool = False
     upstream_timeout_sec: float = 10.0
-    tool_annotation_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-def verify_airlock_headers(
-    headers: Mapping[str, str],
-    raw_body: bytes,
-    config: AirlockConfig,
-    now_epoch: float | None = None,
-) -> tuple[bool, int, str]:
-    """Verify Zero-Trust ingress headers + Bearer secret (+ optional body HMAC)."""
-    lower_headers = {k.lower(): v for k, v in headers.items()}
-
+def _has_credentials(lower_headers: Mapping[str, str], config: AirlockConfig) -> bool:
     cf_ok = bool(config.cf_client_id and config.cf_client_secret) and (
         constant_time_equals(lower_headers.get("cf-access-client-id"), config.cf_client_id)
         and constant_time_equals(
@@ -243,32 +264,32 @@ def verify_airlock_headers(
         )
     )
 
-    if config.ingress_mode == "cloudflare" and not cf_ok:
-        return False, 401, "missing or invalid Cloudflare Access Service Token headers"
-    if config.ingress_mode == "pangolin" and not pangolin_ok:
-        return False, 401, "missing or invalid Pangolin Zero-Trust headers"
-    if config.ingress_mode == "either" and not (cf_ok or pangolin_ok):
-        return False, 401, "missing or invalid Zero-Trust ingress Service Token headers"
-    if config.ingress_mode not in ("cloudflare", "pangolin", "either"):
-        return False, 500, "invalid ingress_mode configuration"
+    ingress = {"cloudflare": cf_ok, "pangolin": pangolin_ok, "either": cf_ok or pangolin_ok}
+    auth = lower_headers.get("authorization", "")
+    bearer = auth.startswith("Bearer ") and constant_time_equals(auth[7:].strip(), config.bearer_secret)
+    return ingress.get(config.ingress_mode, False) and bearer
 
-    auth_hdr = lower_headers.get("authorization", "")
-    if not auth_hdr.startswith("Bearer "):
-        return False, 401, "missing Authorization: Bearer header"
-    bearer_token = auth_hdr[len("Bearer ") :].strip()
-    if not constant_time_equals(bearer_token, config.bearer_secret):
-        return False, 403, "invalid Authorization Bearer credential"
 
-    sig_hdr = lower_headers.get("x-wardkey-signature")
-    if config.require_hmac_signature or sig_hdr is not None:
-        if not sig_hdr:
-            return False, 403, "missing required X-Wardkey-Signature HMAC header"
-        sig_ok, sig_reason = verify_request_hmac(
-            config.bearer_secret, sig_hdr, raw_body, now_epoch=now_epoch
-        )
-        if not sig_ok:
-            return False, 403, sig_reason
+def _signature_error(headers: Mapping[str, str], body: bytes, config: AirlockConfig,
+                     now_epoch: float | None = None) -> str | None:
+    signature = headers.get("x-wardkey-signature")
+    if signature is None:
+        return _MISSING_SIGNATURE if config.require_hmac_signature else None
+    valid, reason = verify_request_hmac(config.bearer_secret, signature, body, now_epoch)
+    return None if valid else reason
 
+
+def verify_airlock_headers(
+    headers: Mapping[str, str],
+    raw_body: bytes,
+    config: AirlockConfig,
+    now_epoch: float | None = None,
+) -> tuple[bool, int, str]:
+    lowered = {k.lower(): v for k, v in headers.items()}
+    if not _has_credentials(lowered, config):
+        return False, 401, "Unauthorized"
+    if reason := _signature_error(lowered, raw_body, config, now_epoch):
+        return False, 403, reason
     return True, 200, "ok"
 
 
@@ -289,24 +310,18 @@ def is_tool_permitted_by_policy(
         return False, f"tool '{tool_name}' is not in fail-closed allowedTools"
 
     # Per MCP 2026-07-28 spec: omitted or non-boolean hints fail closed (readOnlyHint=False, destructiveHint=True)
-    ann = upstream_annotations if isinstance(upstream_annotations, Mapping) else {}
+    if not isinstance(upstream_annotations, Mapping):
+        return False, "missing annotations"
+    ann = upstream_annotations
     raw_ro = ann.get("readOnlyHint")
     raw_dest = ann.get("destructiveHint")
     read_only_hint = raw_ro is True
     destructive_hint = raw_dest is not False
 
-    if allowlist.get("enforceReadOnlyAnnotations", True):
-        if rule.get("requireReadOnlyHint", True):
-            if not read_only_hint or destructive_hint:
-                return (
-                    False,
-                    f"tool '{tool_name}' blocked: upstream annotations lack readOnlyHint=true/destructiveHint=false",
-                )
-        elif rule.get("requireNonDestructive", True) and destructive_hint:
-            return (
-                False,
-                f"tool '{tool_name}' blocked: upstream destructiveHint is true (or omitted)",
-            )
+    bounded = rule.get("mode") == "bounded_a2a_write"
+    write_hint = bounded and rule.get("requireReadOnlyHint") is False and raw_ro is False
+    if destructive_hint or not (read_only_hint or write_hint):
+        return False, "missing required safe tool annotations"
 
     return True, "ok"
 
@@ -321,13 +336,12 @@ def sanitize_and_validate_tool_call(
     if not isinstance(arguments, dict):
         return False, "tool arguments must be a JSON object", {}
 
-    cached_ann = config.tool_annotation_cache.get(tool_name)
-    # If annotations haven't been cached yet, fetch upstream `tools/list` once to verify
-    if cached_ann is None:
-        refresh_annotation_cache(config)
-        cached_ann = config.tool_annotation_cache.get(tool_name)
-
-    ok, reason = is_tool_permitted_by_policy(tool_name, cached_ann, config.allowlist)
+    if tool_name not in config.allowlist["allowedTools"]:
+        return False, "unknown tool", {}
+    annotations = _current_annotations(config, tool_name)
+    if annotations is None:
+        return False, "no verified annotations", {}
+    ok, reason = is_tool_permitted_by_policy(tool_name, annotations, config.allowlist)
     if not ok:
         return False, reason, {}
 
@@ -336,7 +350,23 @@ def sanitize_and_validate_tool_call(
     pinned_actor = str(config.allowlist.get("pinnedCloudActor", "mcp:wardkey:remote-agent"))
     max_chars = int(config.allowlist.get("maxMessageChars", 8000))
 
-    if rule.get("mode") == "bounded_a2a_write":
+    bounded = rule.get("mode") == "bounded_a2a_write"
+    if "allowedArgs" in rule:
+        allowed = set(_string_list(rule, "allowedArgs"))
+    elif bounded:
+        allowed = {"actor", "to", "message", "idempotency_key"} if tool_name == "board_post" else set()
+    else:
+        allowed = set(arguments)
+    if not allowed.issuperset(arguments):
+        return False, "unexpected tool argument", {}
+    if bounded:
+        for key, value in arguments.items():
+            if not isinstance(value, str) or len(value) > max_chars:
+                return False, "expected bounded string arguments", {}
+            cleaned = scrub_egress_text(value)
+            if len(cleaned) > max_chars:
+                return False, "redacted argument too long", {}
+            sanitized[key] = cleaned
         # Pin caller identity so remote agents can never impersonate local operators
         sanitized["actor"] = pinned_actor
         if tool_name == "board_post":
@@ -351,9 +381,6 @@ def sanitize_and_validate_tool_call(
             msg = sanitized.get("message", "")
             if not isinstance(msg, str) or not msg.strip():
                 return False, "board_post requires non-empty string 'message'", {}
-            if len(msg) > max_chars:
-                return False, f"board_post message exceeds {max_chars} chars", {}
-            sanitized["message"] = scrub_egress_text(msg)
             if not sanitized.get("idempotency_key"):
                 digest = hashlib.sha256(
                     f"{rpc_id}:{recipient}:{sanitized['message']}".encode("utf-8")
@@ -361,6 +388,10 @@ def sanitize_and_validate_tool_call(
                 sanitized["idempotency_key"] = f"airlock-{digest}"
         elif tool_name == "board_ack":
             sanitized["inbox"] = pinned_actor
+
+        if any(len(value) > max_chars or scrub_egress_text(value) != value
+               for value in sanitized.values()):
+            return False, "invalid final write fields", {}
 
     return True, "ok", sanitized
 
@@ -380,32 +411,29 @@ def _post_upstream_json(
     }
     if extra_headers:
         hdrs.update(extra_headers)
-    req = urllib.request.Request(upstream_url, data=raw, headers=hdrs, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        resp_bytes = resp.read(2 * 1024 * 1024)
+    resp_bytes = post(upstream_url, raw, hdrs, timeout_sec, 2 * 1024 * 1024)
     parsed = json.loads(resp_bytes.decode("utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError("upstream MCP server returned non-object JSON")
     return parsed
 
 
-def refresh_annotation_cache(config: AirlockConfig) -> None:
-    """Fetch upstream `tools/list` to populate verified MCP 2026-07-28 annotations."""
+def _current_annotations(config: AirlockConfig, name: str) -> dict[str, Any] | None:
+    """Each call uses its own fresh response, never another request's snapshot."""
     probe = {"jsonrpc": "2.0", "id": "airlock-ann-sync", "method": "tools/list", "params": {}}
     try:
-        upstream_resp = _post_upstream_json(
-            config.upstream_url, probe, timeout_sec=config.upstream_timeout_sec
-        )
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-        return
-    tools = upstream_resp.get("result", {}).get("tools", [])
-    if isinstance(tools, list):
-        new_cache: dict[str, dict[str, Any]] = {}
-        for item in tools:
-            if isinstance(item, dict) and isinstance(item.get("name"), str):
-                ann = item.get("annotations")
-                new_cache[item["name"]] = dict(ann) if isinstance(ann, dict) else {}
-        config.tool_annotation_cache = new_cache
+        response = _post_upstream_json(config.upstream_url, probe, config.upstream_timeout_sec)
+    except (ValueError, OSError, RecursionError):
+        return None
+    result = response.get("result")
+    if "error" in response or response.get("id") != probe["id"] or not isinstance(result, dict):
+        return None
+    tools = result.get("tools")
+    if not isinstance(tools, list):
+        return None
+    matches = [t for t in tools if isinstance(t, dict) and t.get("name") == name]
+    ann = matches[0].get("annotations") if len(matches) == 1 else None
+    return dict(ann) if isinstance(ann, dict) else None
 
 
 def process_mcp_jsonrpc(
@@ -433,9 +461,8 @@ def process_mcp_jsonrpc(
 
     rpc_id = payload.get("id")
     method = payload.get("method")
-    if not isinstance(method, str) or method not in config.allowlist.get(
-        "allowedJsonRpcMethods", []
-    ):
+    methods = _string_list(config.allowlist, "allowedJsonRpcMethods")
+    if not isinstance(method, str) or method not in methods:
         return 403, {
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -475,22 +502,19 @@ def process_mcp_jsonrpc(
                 },
             }
 
-        raw_tools = upstream.get("result", {}).get("tools", [])
+        result = upstream.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+            return 502, {"jsonrpc": "2.0", "id": rpc_id,
+                         "error": {"code": -32002, "message": "invalid tool list"}}
         filtered_tools: list[dict[str, Any]] = []
-        new_cache: dict[str, dict[str, Any]] = {}
-        if isinstance(raw_tools, list):
-            for tool in raw_tools:
-                if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-                    continue
-                tname = tool["name"]
-                ann = tool.get("annotations")
-                ann_dict = dict(ann) if isinstance(ann, dict) else {}
-                new_cache[tname] = ann_dict
-                ok, _ = is_tool_permitted_by_policy(tname, ann_dict, config.allowlist)
-                if ok:
-                    filtered_tools.append(tool)
-        config.tool_annotation_cache = new_cache
-        upstream_result = dict(upstream.get("result", {}))
+        for tool in result["tools"]:
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                continue
+            ann = tool.get("annotations")
+            ok, _ = is_tool_permitted_by_policy(tool["name"], ann, config.allowlist)
+            if ok:
+                filtered_tools.append(tool)
+        upstream_result = dict(result)
         upstream_result["tools"] = filtered_tools
         return 200, scrub_egress({"jsonrpc": "2.0", "id": rpc_id, "result": upstream_result})
 
@@ -540,7 +564,20 @@ def process_mcp_jsonrpc(
             }
         return 200, scrub_egress(upstream)
 
-    # initialize / resources/list / resources/read
+    if method == "resources/read":
+        params = payload.get("params")
+        uri = params.get("uri") if isinstance(params, dict) else None
+        prefixes = _string_list(config.allowlist, "allowedResourceUris")
+        if (not isinstance(uri, str) or not uri.startswith(tuple(prefixes))
+                or any(c in uri for c in "%\\?#") or ".." in uri.split("/")
+                or any(ord(c) < 33 or ord(c) == 127 for c in uri)):
+            return 403, {"jsonrpc": "2.0", "id": rpc_id,
+                         "error": {"code": -32003, "message": "resource denied"}}
+        payload = {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": {"uri": uri}}
+    elif method != "initialize":
+        return 403, {"jsonrpc": "2.0", "id": rpc_id,
+                     "error": {"code": -32601, "message": "unsupported method"}}
+
     try:
         upstream = _post_upstream_json(
             config.upstream_url,
@@ -576,13 +613,25 @@ _HTTP_STATUS_TEXT = {
 }
 
 
+_MISSING_SIGNATURE = "Missing required signature"
+
+
+def _signature_denied(reason: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": reason}}
+
+
+_UNAUTHORIZED = {"jsonrpc": "2.0", "id": None,
+                 "error": {"code": -32001, "message": "Unauthorized"}}
+
+
 class AirlockAsyncServer:
-    """Minimal production-hardened asyncio HTTP/1.1 server for Streamable-HTTP MCP."""
+    """One request per connection; JSON-response subset only."""
 
     def __init__(self, config: AirlockConfig, host: str = DEFAULT_BIND_HOST, port: int = DEFAULT_BIND_PORT) -> None:
         self.config = config
         self.host = host
         self.port = port
+        self._slots = asyncio.Semaphore(64)
         self._server: asyncio.Server | None = None
 
     @property
@@ -592,7 +641,15 @@ class AirlockAsyncServer:
         return int(self._server.sockets[0].getsockname()[1])
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        try:
+            loopback = ipaddress.ip_address(self.host).is_loopback
+        except ValueError:
+            loopback = self.host == "localhost"
+        if not loopback:
+            print("Warning: non-loopback bind; use a trusted TLS ingress.", file=sys.stderr)
+        self._server = await asyncio.start_server(
+            self._handle_client, self.host, self.port, limit=MAX_HEADER_BYTES
+        )
 
     async def close(self) -> None:
         if self._server is not None:
@@ -626,103 +683,108 @@ class AirlockAsyncServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        try:
-            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
-            if len(raw_head) > MAX_HEADER_BYTES:
-                await self._send_json(writer, 400, {"error": "headers too large"})
-                return
-
-            head_lines = raw_head.decode("iso-8859-1").split("\r\n")
-            req_line = head_lines[0].split(" ")
-            if len(req_line) < 2:
-                await self._send_json(writer, 400, {"error": "malformed request line"})
-                return
-            http_method, req_path = req_line[0].upper(), req_line[1].split("?", 1)[0]
-
-            headers: dict[str, str] = {}
-            for line in head_lines[1:]:
-                if not line:
-                    continue
-                k, sep, v = line.partition(":")
-                if sep:
-                    headers[k.strip().lower()] = v.strip()
-
-            if http_method == "GET" and req_path == "/healthz":
-                await self._send_json(
-                    writer,
-                    200,
-                    {"ok": True, "service": "wardkey-airlock", "posture": "fail-closed"},
-                )
-                return
-
-            if req_path != "/mcp":
-                await self._send_json(writer, 404, {"error": "not found"})
-                return
-
-            max_bytes = int(self.config.allowlist.get("maxRequestBytes", 262144))
-            content_len_str = headers.get("content-length", "0")
-            if not content_len_str.isdigit():
-                await self._send_json(writer, 400, {"error": "invalid Content-Length"})
-                return
-            content_len = int(content_len_str)
-            if content_len > max_bytes:
-                await self._send_json(writer, 413, {"error": "request body exceeds cap"})
-                return
-
-            raw_body = await asyncio.wait_for(reader.readexactly(content_len), timeout=10.0) if content_len > 0 else b""
-
-            auth_ok, auth_status, auth_reason = verify_airlock_headers(
-                headers, raw_body, self.config
-            )
-            if not auth_ok:
-                await self._send_json(
-                    writer,
-                    auth_status,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32001, "message": auth_reason},
-                    },
-                )
-                return
-
-            if http_method == "DELETE":
-                await self._send_json(writer, 204, None)
-                return
-            if http_method != "POST":
-                await self._send_json(writer, 405, {"error": "POST required for /mcp"})
-                return
-
-            ctype = headers.get("content-type", "")
-            if "application/json" not in ctype.lower():
-                await self._send_json(writer, 415, {"error": "Content-Type must be application/json"})
-                return
-
-            try:
-                parsed_json = json.loads(raw_body.decode("utf-8"))
-            except ValueError:
-                await self._send_json(
-                    writer,
-                    400,
-                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
-                )
-                return
-
-            status, resp_obj = await asyncio.to_thread(
-                process_mcp_jsonrpc, parsed_json, self.config, headers
-            )
-            await self._send_json(writer, status, resp_obj)
-        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError):
-            try:
-                await self._send_json(writer, 400, {"error": "incomplete or oversized HTTP stream"})
-            except OSError:
-                pass
-        finally:
+        if self._slots.locked():
             writer.close()
+            return
+        async with self._slots:
             try:
-                await writer.wait_closed()
+                async with asyncio.timeout(10):
+                    await self._request(reader, writer)
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                await self._send_json(writer, 400, {"error": "invalid HTTP stream"})
             except OSError:
-                pass
+                pass  # Includes deadline expiry and disconnected peers.
+            except Exception:
+                await self._send_json(writer, 500, {"error": "internal error"})
+            finally:
+                writer.close()
+
+    async def _request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        raw_head = await reader.readuntil(b"\r\n\r\n")
+        if len(raw_head) > MAX_HEADER_BYTES:
+            await self._send_json(writer, 400, {"error": "headers too large"})
+            return
+
+        head_lines = raw_head.decode("iso-8859-1").split("\r\n")
+        req_line = head_lines[0].split(" ")
+        if len(req_line) < 2:
+            await self._send_json(writer, 400, {"error": "malformed request line"})
+            return
+        http_method, req_path = req_line[0].upper(), req_line[1].split("?", 1)[0]
+
+        headers: dict[str, str] = {}
+        for line in head_lines[1:]:
+            if not line:
+                continue
+            k, sep, v = line.partition(":")
+            key = k.lower()
+            if (not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", key)
+                    or "\r" in v or "\n" in v or key in headers or key == "transfer-encoding"):
+                await self._send_json(writer, 400, {"error": "invalid HTTP header"})
+                return
+            headers[key] = v.strip(" \t")
+
+        if http_method == "GET" and req_path == "/healthz":
+            await self._send_json(
+                writer,
+                200,
+                {"ok": True, "service": "wardkey-airlock", "posture": "fail-closed"},
+            )
+            return
+
+        if req_path != "/mcp":
+            await self._send_json(writer, 404, {"error": "not found"})
+            return
+
+        if not _has_credentials(headers, self.config):
+            await self._send_json(writer, 401, _UNAUTHORIZED)
+            return
+
+        if self.config.require_hmac_signature and not headers.get("x-wardkey-signature"):
+            await self._send_json(writer, 403, _signature_denied(_MISSING_SIGNATURE))
+            return
+
+        max_bytes = int(self.config.allowlist.get("maxRequestBytes", 262144))
+        content_len_str = headers.get("content-length", "0")
+        if not re.fullmatch("[0-9]{1,7}", content_len_str):
+            await self._send_json(writer, 400, {"error": "invalid Content-Length"})
+            return
+        content_len = int(content_len_str)
+        if content_len > max_bytes:
+            await self._send_json(writer, 413, {"error": "request body exceeds cap"})
+            return
+
+        raw_body = await reader.readexactly(content_len)
+        if reason := _signature_error(headers, raw_body, self.config):
+            await self._send_json(writer, 403, _signature_denied(reason))
+            return
+
+        if http_method == "DELETE":
+            await self._send_json(writer, 204, None)
+            return
+        if http_method != "POST":
+            await self._send_json(writer, 405, {"error": "POST required for /mcp"})
+            return
+
+        ctype = headers.get("content-type", "")
+        if "application/json" not in ctype.lower():
+            await self._send_json(writer, 415, {"error": "Content-Type must be application/json"})
+            return
+
+        try:
+            parsed_json = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, RecursionError):
+            await self._send_json(
+                writer,
+                400,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+            )
+            return
+
+        status, resp_obj = await asyncio.to_thread(
+            process_mcp_jsonrpc, parsed_json, self.config, headers
+        )
+        await self._send_json(writer, status, resp_obj)
 
 
 def build_config_from_env(allowlist_path: Path, upstream_url: str, ingress_mode: str) -> AirlockConfig:

@@ -177,12 +177,12 @@ class _MockUpstreamMCP:
         self._thread.join(timeout=2.0)
 
 
-def _http_request(
+def _http_request_raw(
     url: str,
     method: str = "POST",
     body: bytes | None = None,
     headers: dict[str, str] | None = None,
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, bytes]:
     req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -191,6 +191,16 @@ def _http_request(
     except urllib.error.HTTPError as err:
         status = int(err.code)
         raw = err.read()
+    return status, raw
+
+
+def _http_request(
+    url: str,
+    method: str = "POST",
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    status, raw = _http_request_raw(url, method, body, headers)
     parsed = json.loads(raw.decode("utf-8")) if raw else {}
     return status, parsed
 
@@ -300,7 +310,7 @@ class AirlockLiveServerTests(unittest.IsolatedAsyncioTestCase):
             "Authorization": f"Bearer {B_VAL}",
         }
 
-    async def test_live_unauthorized_401_and_bad_bearer_403(self) -> None:
+    async def test_live_missing_credentials_and_bad_bearer_401(self) -> None:
         base_url = await self._start_airlock(ingress_mode="cloudflare")
 
         health_status, health_body = await asyncio.to_thread(
@@ -320,7 +330,7 @@ class AirlockLiveServerTests(unittest.IsolatedAsyncioTestCase):
             {"Content-Type": "application/json", "Authorization": f"Bearer {B_VAL}"},
         )
         self.assertEqual(status, 401)
-        self.assertIn("Cloudflare", body["error"]["message"])
+        self.assertEqual(body["error"]["message"], "Unauthorized")
 
         # Valid CF headers but missing Bearer -> 401
         status_no_bearer, _ = await asyncio.to_thread(
@@ -336,7 +346,7 @@ class AirlockLiveServerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status_no_bearer, 401)
 
-        # Valid CF headers but wrong Bearer -> 403
+        # Valid CF headers but wrong Bearer -> 401
         status_bad_bearer, _ = await asyncio.to_thread(
             _http_request,
             f"{base_url}/mcp",
@@ -349,7 +359,25 @@ class AirlockLiveServerTests(unittest.IsolatedAsyncioTestCase):
                 "Authorization": "Bearer wrong-credential-value",
             },
         )
-        self.assertEqual(status_bad_bearer, 403)
+        self.assertEqual(status_bad_bearer, 401)
+        self.assertEqual(self.upstream.received_calls, [])
+
+    async def test_live_identical_401_bodies(self) -> None:
+        base_url = await self._start_airlock(ingress_mode="cloudflare")
+        ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+        missing_cf = {"Content-Type": "application/json", "Authorization": f"Bearer {B_VAL}"}
+        missing_bearer = self._cf_headers()
+        del missing_bearer["Authorization"]
+        wrong_bearer = {**missing_bearer, "Authorization": "Bearer incorrect"}
+        bodies = []
+        for headers in (missing_cf, missing_bearer, wrong_bearer):
+            status, body = await asyncio.to_thread(
+                _http_request_raw, f"{base_url}/mcp", "POST", ping, headers
+            )
+            self.assertEqual(status, 401)
+            self.assertEqual(json.loads(body)["error"]["message"], "Unauthorized")
+            bodies.append(body)
+        self.assertEqual(bodies, [bodies[0]] * 3)
         self.assertEqual(self.upstream.received_calls, [])
 
     async def test_live_cloudflare_service_token_and_bearer_pass(self) -> None:
