@@ -21,7 +21,7 @@ The server behind this airlock offers three tools. The policy allows one.
 | `tools/list` | `list_orders` only |
 | `tools/call list_orders` | `order 7 shipped from [REDACTED:LAN_IP]` |
 | `tools/call refund_order` | `403` policy denied |
-| Any request without its credentials | `401` |
+| Any `/mcp` request without its credentials | `401` |
 
 ## Quick start
 
@@ -73,13 +73,14 @@ length 72 exceeds 64-char limit -> fix: set serverKey='ios'
 ```
 
 **[`ssh_env_guard.sh`](scripts/ssh_env_guard.sh)** keeps login banners from breaking tools that read your
-environment over SSH. Paste its lines at the top of your `.bashrc` or `.zshrc`.
+environment over SSH. Paste its lines near the top of your `.bashrc` or `.zshrc`, below any exports those
+tools need: a non-interactive shell stops reading there.
 
 ## Limits
 
 - Redaction is best effort. It matches known patterns and is not a data-loss boundary, so don't expose a tool whose answers you couldn't afford to leak.
 - It handles plain JSON responses. Event streams and MCP sessions are not supported.
-- The read-only check trusts how the server behind it labels its own tools.
+- `readOnlyHint` is a hint from the server behind it, not a security boundary. Only list tools you have checked yourself.
 
 ## Read more
 
