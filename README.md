@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
-  <img src="assets/banner-light.svg" width="100%" alt="wardkey. An airlock between remote agents and your MCP tools.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
+  <img src="docs/banner-light.svg" width="100%" alt="wardkey. An airlock between remote agents and your MCP tools.">
 </picture>
 
 [![CI](https://github.com/davesanvil/wardkey/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/davesanvil/wardkey/actions/workflows/ci.yml)
