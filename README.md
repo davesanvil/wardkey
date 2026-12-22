@@ -1,18 +1,89 @@
-# wardkey
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+  <img src="assets/banner-light.svg" width="100%" alt="wardkey. An airlock between remote agents and your MCP tools.">
+</picture>
 
-Zero-dependency Python stdlib airlock and multi-harness MCP doctor for remote AI coding agents:
+[![CI](https://github.com/davesanvil/wardkey/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/davesanvil/wardkey/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-DC9E01)](pyproject.toml)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-DC9E01)](LICENSE)
 
-1. **Streamable-HTTP MCP Airlock** ([`wardkey/airlock.py`](wardkey/airlock.py)) — Constant-time Cloudflare Access Service Token, Pangolin token, and Bearer verification; fail-closed MCP `readOnlyHint` / `destructiveHint` gating (blocking unannotated tools and JSON-RPC batch smuggling); and recursive egress redaction of 1Password keys, Tailscale keys/CGNAT IPs, RFC1918 LAN IPs, and API tokens.
-2. **64-Char MCP Tool-Name Doctor** ([`wardkey/mcp_name_doctor.py`](wardkey/mcp_name_doctor.py)) — `O_NOFOLLOW` scanner catching `mcp_<plugin>_<server>_<tool>` names that exceed the 64-character tool-registration limit before tools silently drop at session startup.
-3. **Non-TTY SSH Resolver Guard** ([`scripts/ssh_env_guard.sh`](scripts/ssh_env_guard.sh)) — Keeps login banners and interactive TUIs from hanging or corrupting non-interactive SSH environment resolution.
+You want an agent in the cloud to use an MCP server at home, but only the tools you picked. `wardkey` sits in
+front of that server and lets through the tools on your list that are marked read-only. Everything else is refused.
 
-## Quick Start
+It is Python's standard library and nothing else.
 
-```bash
-python3 -B -m wardkey.airlock --help
-python3 -B -m wardkey.mcp_name_doctor --help
-python3 -B -m unittest discover -s tests -v
+## See it work
+
+The server behind this airlock offers three tools. The policy allows one.
+
+| The agent sends | What comes back |
+|---|---|
+| `tools/list` | `list_orders` only |
+| `tools/call list_orders` | `order 7 shipped from [REDACTED:LAN_IP]` |
+| `tools/call refund_order` | `403` policy denied |
+| Any request without its credentials | `401` |
+
+## Quick start
+
+```sh
+pip install git+https://github.com/davesanvil/wardkey
 ```
+
+Write a policy. The one in the package allows no methods, so the airlock stays shut until you do.
+
+```json
+{
+  "policyName": "orders-read-only",
+  "defaultDecision": "deny",
+  "allowedJsonRpcMethods": ["initialize", "notifications/initialized", "tools/list", "tools/call"],
+  "allowedTools": {
+    "list_orders": { "mode": "read_only" }
+  }
+}
+```
+
+Set the credentials, check the policy, then start it in front of your server:
+
+```sh
+export WARDKEY_AIRLOCK_BEARER_TOKEN=...   # at least 24 characters
+export CF_ACCESS_CLIENT_ID=... CF_ACCESS_CLIENT_SECRET=...
+
+wardkey-airlock --allowlist policy.json --check-config
+wardkey-airlock --allowlist policy.json --upstream-url http://localhost:8080/mcp
+```
+
+It listens on `127.0.0.1:8094`, meant to sit behind a Cloudflare Tunnel with an Access service token.
+For a Pangolin tunnel, add `--ingress-mode pangolin` and set `PANGOLIN_TOKEN_ID` and `PANGOLIN_TOKEN_SECRET`.
+
+## What a request passes through
+
+1. **Credentials.** The tunnel's service token and your bearer token both have to match.
+2. **Method.** Only the JSON-RPC methods in your policy. Batches are refused.
+3. **Tool.** On your list, and marked `readOnlyHint: true` and `destructiveHint: false` by the server. A missing hint counts as unsafe.
+4. **Answer.** Common token formats and private IPv4 addresses are redacted on the way out.
+
+## Also in the box
+
+**`wardkey-mcp-doctor`** finds MCP tool names that are too long to register. Antigravity CLI builds them as
+`mcp_<plugin>_<server>_<tool>` and drops any over 64 characters.
+
+```
+VIOLATION: mcp_my-long-plugin-name_internal-orders-service_export_all_orders_as_csv (72 chars):
+length 72 exceeds 64-char limit -> fix: set serverKey='ios'
+```
+
+**[`ssh_env_guard.sh`](scripts/ssh_env_guard.sh)** keeps login banners from breaking tools that read your
+environment over SSH. Paste its lines at the top of your `.bashrc` or `.zshrc`.
+
+## Limits
+
+- Redaction is best effort. It matches known patterns and is not a data-loss boundary, so don't expose a tool whose answers you couldn't afford to leak.
+- It handles plain JSON responses. Event streams and MCP sessions are not supported.
+- The read-only check trusts how the server behind it labels its own tools.
+
+## Read more
+
+[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Report a security problem](SECURITY.md)
 
 ## License
 
