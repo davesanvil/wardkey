@@ -2,6 +2,17 @@
 
 All notable changes to `wardkey` are documented in this file.
 
+## [Unreleased]
+
+### Security
+- Request bodies with repeated object keys, including keys that differ only in letter case, are refused.
+  This includes tool arguments, such as header maps, whose names differ only in case.
+- Malformed replies from an upstream server are handled as upstream errors.
+- `initialize` and `tools/list` are forwarded with the standard JSON-RPC members only.
+- Egress redaction covers values that follow escape sequences, quoted values in serialized JSON, more
+  token and address formats, and credentials in URLs and Basic authorization values.
+- The doctor's text output escapes non-printing characters.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

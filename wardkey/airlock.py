@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
@@ -22,7 +24,7 @@ import time
 import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from wardkey._http import post
 
@@ -33,40 +35,67 @@ MAX_HEADER_BYTES = 32 * 1024
 MAX_ALLOWLIST_BYTES = 512 * 1024
 HMAC_CLOCK_SKEW_SECONDS = 300
 
-# Egress scrubbing patterns (compiled once at import time)
-_SCRUB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    # 1Password Service Account tokens (`ops_...`) & Secret Keys (`A3-XXXXXX-...`)
-    (re.compile(r"(?<![A-Za-z0-9])ops_[A-Za-z0-9+/=_-]{16,}"), "[REDACTED:1PASSWORD_SA]"),
-    (re.compile(r"(?<![A-Za-z0-9])A3-[A-Z0-9]{6}-[A-Z0-9-]{11,}"), "[REDACTED:1PASSWORD_KEY]"),
-    # Tailscale auth/API/OAuth keys & 100.64.x.x/10 CGNAT addresses
-    (
-        re.compile(r"(?<![A-Za-z0-9])tskey-(?:auth|api|client|oauth|webhook)-[A-Za-z0-9_-]{8,}"),
-        "[REDACTED:TAILSCALE_KEY]",
-    ),
-    # GitHub tokens & PATs
-    (re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"), "[REDACTED:GITHUB_TOKEN]"),
-    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED:GITHUB_TOKEN]"),
-    # LLM / Cloud provider keys
-    (re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{18,}"), "[REDACTED:API_KEY]"),
-    (re.compile(r"(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{18,}"), "[REDACTED:API_KEY]"),
-    # Authorization Bearer tokens in logs/headers (ignoring ${ENV_VAR} & [REDACTED:...])
-    (
-        re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+(?!\$\{[A-Z0-9_]+\}|\[REDACTED:)[A-Za-z0-9._~+/=-]{16,}"),
-        "Bearer [REDACTED:TOKEN]",
-    ),
-    (re.compile(r"(?<![A-Za-z0-9])AKIA[A-Z0-9]{16}"), "[REDACTED:AWS]"),
-    (re.compile(r"(?<![A-Za-z0-9])xoxb-[A-Za-z0-9-]+"), "[REDACTED:SLACK]"),
-    (re.compile(r"(?<![A-Za-z0-9])eyJ[\w-]*\.[\w-]+\.[\w-]*"), "[REDACTED:JWT]"),
+# Escape sequences (serialized text, URL encoding, terminal colour) can end in an
+# alphanumeric character, so a token or address may start right after one.
+_ESC = (
+    r"(?<=\\[abfnrtv0-7])|(?<=\\[0-7]{3})|(?<=\\x[0-9a-fA-F]{2})|(?<=\\u[0-9a-fA-F]{4})"
+    r"|(?<=\\U[0-9a-fA-F]{8})|(?<=%[0-9a-fA-F]{2})"
+    r"|(?<=[\[;][A-Za-z])|(?<=[\[;][0-9][A-Za-z])|(?<=[\[;][0-9]{2}[A-Za-z])|(?<=[\[;][0-9]{3}[A-Za-z])"
 )
+_B = rf"(?:(?<![A-Za-z0-9])|{_ESC})"
+_GAP = r"(?:\s|\\+[nrt]|%20)"
+
+# Egress scrubbing patterns (compiled once at import time)
+_SCRUB_RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = tuple(
+    (re.compile(pattern), replacement) for pattern, replacement in (
+        # 1Password Service Account tokens (`ops_...`) & Secret Keys (`A3-XXXXXX-...`)
+        (_B + r"ops_[A-Za-z0-9+/=_-]{16,}", "[REDACTED:1PASSWORD_SA]"),
+        (_B + r"A3-[A-Z0-9]{6}-[A-Z0-9-]{11,}", "[REDACTED:1PASSWORD_KEY]"),
+        # Tailscale keys of every type
+        (_B + r"tskey-[a-z]+-[A-Za-z0-9_-]{8,}", "[REDACTED:TAILSCALE_KEY]"),
+        # GitHub tokens & PATs
+        (_B + r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:GITHUB_TOKEN]"),
+        (_B + r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED:GITHUB_TOKEN]"),
+        # LLM / Cloud provider keys
+        (_B + r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{18,}", "[REDACTED:API_KEY]"),
+        (_B + r"xai-[A-Za-z0-9_-]{18,}", "[REDACTED:API_KEY]"),
+        (_B + r"AIza[A-Za-z0-9_-]{30,}", "[REDACTED:API_KEY]"),
+        # Authorization Bearer/Basic values (ignoring ${ENV_VAR} & [REDACTED:...])
+        (
+            r"(?i)" + _B + r"Bearer" + _GAP + r"+(?!\$\{[A-Z0-9_]+\}|\[REDACTED:)[A-Za-z0-9._~+/=-]{16,}",
+            "Bearer [REDACTED:TOKEN]",
+        ),
+        (
+            r"(?i)(Authorization(?:\\*[\"'])?" + _GAP + r"*[:=]" + _GAP + r"*(?:\\*[\"'])?Basic"
+            + _GAP + r"+)[A-Za-z0-9+/_=-]+",
+            r"\1[REDACTED:TOKEN]",
+        ),
+        # Passwords embedded in URLs
+        (r"(?:(?<=://)|(?<=:\\/\\/))[^/\s\"'?#:@]*:(?:[^/\s\"'?#\\]|\\(?![nrt]))*@", "[REDACTED:URL_CREDENTIALS]@"),
+        (_B + r"(?:AKIA[A-Z0-9]{16}|ASIA[A-Z0-9]{16}(?![A-Z0-9]))", "[REDACTED:AWS]"),
+        (_B + r"(?:xoxb-[A-Za-z0-9-]+|(?:xox[acdeoprs]|xapp)-[A-Za-z0-9%-]{8,})", "[REDACTED:SLACK]"),
+        (_B + r"eyJ[\w-]*+(\.[\w-]+\.[\w-]*)?", lambda m: "[REDACTED:JWT]" if m[1] else m[0]),
+    )
+)
+_BASIC = re.compile(_B + r"(Basic" + _GAP + r"+)([A-Za-z0-9+/]{8,}={0,2})")
 
 _SECRET = r"(?:pass(?:word|wd)?|secret|token|api[_.-]?key|private[_.-]?key|credential)"
 _SECRET_KEY = re.compile(_SECRET, re.I)
-_ASSIGN = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9])(?:client|access|cloudflare)?[_-]?{_SECRET}(?:[_-]?key)?["']?\s*[:=]\s*"""
+# The key may start a word or a camelCase compound; its quotes may be escaped.
+# The compounds are listed so that page tokens and `hasSecret` flags stay readable.
+_CAMEL = (
+    r"(?-i:(?<=[A-Za-z])(?=Password|PASSWORD|Passwd|ApiKey|PrivateKey|ClientSecret)"
+    r"|(?<=refresh)(?=Token)|(?<=session)(?=Token)|(?<=auth)(?=Token)|(?<=api)(?=Token)|(?<=API)(?=Token))"
 )
+_ASSIGN = re.compile(
+    rf"(?i)(?:{_B}|{_CAMEL})(?:client|access|cloudflare)?[_-]?{_SECRET}"
+    rf"""(?:(?:[_-]?access)?[_-]?key)?(?:\\+u0022|\\*["'])?{_GAP}*(?:[:=]|%3[ad]){_GAP}*"""
+)
+_OPEN_QUOTE = re.compile(r"""\\+u0022|\\*["']""")
+_SCHEME = re.compile(rf"(?i)(?:Bearer|Basic){_GAP}+")
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
-_V4 = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?!\d)(?!\.\d)")
-_V6 = re.compile(r"(?<![a-fA-F0-9:])[a-fA-F0-9]{0,4}:[a-fA-F0-9:.]{1,44}")
+_V4 = re.compile(rf"(?:(?<![0-9])(?<![0-9]\.)|{_ESC})(?:[0-9]{{1,3}}\.){{3}}[0-9]{{1,3}}(?!\d)(?!\.\d)")
+_V6 = re.compile(rf"(?:(?<![a-fA-F0-9:])|{_ESC})[a-fA-F0-9]{{0,4}}:[a-fA-F0-9:.]{{1,44}}")
 _ULA = ipaddress.IPv6Network("fc00::/7")
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _LAN = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
@@ -74,18 +103,28 @@ _LAN = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "1
 
 def _address(match: re.Match[str]) -> str:
     token = match[0].rstrip(".")
+    label = ""
+    # A label's colon or a sentence's colon is not part of the address.
+    if token.startswith(":") and (not token.startswith("::") or token.startswith(":::")):
+        label, token = ":", token[1:]
+    if token.endswith(":") and not token.endswith("::"):
+        token = token[:-1]
+    tail = match[0][len(label) + len(token):]
+    plain = token
+    if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}", token):
+        plain = ".".join(str(int(part)) for part in token.split("."))  # drop zero padding
     try:
-        addr = ipaddress.ip_address(token)
+        addr = ipaddress.ip_address(plain)
     except ValueError:
         return match[0]
     if isinstance(addr, ipaddress.IPv4Address):
         if addr in _CGNAT:
-            return "[REDACTED:TAILSCALE_IP]" + match[0][len(token):]
+            return label + "[REDACTED:TAILSCALE_IP]" + tail
         private = any(addr in net for net in _LAN)
     else:
         private = addr.ipv4_mapped is not None or addr in _ULA
     if private or addr.is_loopback or addr.is_link_local:
-        return "[REDACTED:LAN_IP]" + match[0][len(token):]
+        return label + "[REDACTED:LAN_IP]" + tail
     return match[0]
 
 
@@ -95,13 +134,24 @@ def _redact_fields(text: str) -> str:
     while match := _ASSIGN.search(text, start):
         i = match.end()
         parts.append(text[start:i])
-        quote = text[i:i + 1]
-        if quote in ('"', "'"):
-            i += 1
-            while i < len(text) and text[i] != quote:
-                i += 2 if text[i] == "\\" else 1
-            i += 1
+        if opening := _OPEN_QUOTE.match(text, i):
+            # `depth` backslashes before the quote: the value is serialized text.
+            # Its closing quote has the same escaping level.
+            quote = opening[0].lstrip("\\")
+            depth = len(opening[0]) - len(quote)
+            i = opening.end()
+            while (end := text.find(quote, i)) >= 0:
+                run = end
+                while text[run - 1] == "\\":
+                    run -= 1
+                i = end + len(quote)
+                if (end - run) % (2 * depth + 2) == depth:
+                    break
+            else:
+                i = len(text)
         else:
+            if scheme := _SCHEME.match(text, i):
+                i = scheme.end()  # the value is the credential, not the scheme word
             while i < len(text) and text[i] not in ",;}" and not text[i].isspace():
                 i += 1
         parts.append("[REDACTED:SECRET]")
@@ -151,6 +201,15 @@ def verify_request_hmac(
     return True, "ok"
 
 
+def _basic(match: re.Match[str]) -> str:
+    """Redact a bare `Basic` value only when it decodes to printable `user:password`."""
+    try:
+        pair = base64.b64decode(match[2] + "=" * (-len(match[2]) % 4), validate=True).decode("utf-8")
+    except ValueError:
+        return match[0]
+    return match[1] + "[REDACTED:TOKEN]" if ":" in pair and pair.isprintable() else match[0]
+
+
 def scrub_egress_text(text: str) -> str:
     parts: list[str] = []
     start = 0
@@ -167,6 +226,7 @@ def scrub_egress_text(text: str) -> str:
     scrubbed = _redact_fields("".join(parts))
     for pattern, replacement in _SCRUB_RULES:
         scrubbed = pattern.sub(replacement, scrubbed)
+    scrubbed = _BASIC.sub(_basic, scrubbed)
     return _V4.sub(_address, _V6.sub(_address, scrubbed))
 
 
@@ -187,6 +247,14 @@ def scrub_egress(value: Any) -> Any:
                 cleaned[scrubbed_key] = scrub_egress(v)
         return cleaned
     return value
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Refuse objects that another JSON parser could read differently."""
+    if (len({key.casefold() for key, _ in pairs}) != len(pairs)
+            or any(re.search("[\0\ud800-\udfff]", key) for key, _ in pairs)):
+        raise ValueError("ambiguous JSON object keys")
+    return dict(pairs)
 
 
 def load_allowlist_nofollow(path: Path) -> dict[str, Any]:
@@ -423,7 +491,7 @@ def _current_annotations(config: AirlockConfig, name: str) -> dict[str, Any] | N
     probe = {"jsonrpc": "2.0", "id": "airlock-ann-sync", "method": "tools/list", "params": {}}
     try:
         response = _post_upstream_json(config.upstream_url, probe, config.upstream_timeout_sec)
-    except (ValueError, OSError, RecursionError):
+    except (ValueError, OSError, RecursionError, http.client.HTTPException):
         return None
     result = response.get("result")
     if "error" in response or response.get("id") != probe["id"] or not isinstance(result, dict):
@@ -472,6 +540,9 @@ def process_mcp_jsonrpc(
             },
         }
 
+    # Forward only the JSON-RPC members, never extra or look-alike ones.
+    payload = {k: payload[k] for k in ("jsonrpc", "id", "method", "params") if k in payload}
+
     # MCP notifications carry no `id` and expect 202 Accepted
     if method == "notifications/initialized" and "id" not in payload:
         return 202, None
@@ -492,7 +563,7 @@ def process_mcp_jsonrpc(
                 timeout_sec=config.upstream_timeout_sec,
                 extra_headers=forward_headers,
             )
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
             return 502, {
                 "jsonrpc": "2.0",
                 "id": rpc_id,
@@ -553,7 +624,7 @@ def process_mcp_jsonrpc(
                 timeout_sec=config.upstream_timeout_sec,
                 extra_headers=forward_headers,
             )
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
             return 502, {
                 "jsonrpc": "2.0",
                 "id": rpc_id,
@@ -585,7 +656,7 @@ def process_mcp_jsonrpc(
             timeout_sec=config.upstream_timeout_sec,
             extra_headers=forward_headers,
         )
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
         return 502, {
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -772,7 +843,7 @@ class AirlockAsyncServer:
             return
 
         try:
-            parsed_json = json.loads(raw_body.decode("utf-8"))
+            parsed_json = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_unique_keys)
         except (ValueError, RecursionError):
             await self._send_json(
                 writer,
