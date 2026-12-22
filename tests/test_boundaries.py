@@ -73,6 +73,29 @@ class RequestShape(unittest.IsolatedAsyncioTestCase):
             send.assert_not_called()
             self.assertEqual(await status(head + '"method":"initialize","params":{"a":{"k":1},"b":{"K":2}}}'), 200)
 
+    async def test_deeply_nested_upstream_reply(self) -> None:
+        server = airlock.AirlockAsyncServer(config(), port=0)
+        await server.start()
+        self.addAsyncCleanup(server.close)
+        nested = [(b"[", b"]", depth) for depth in (3000, 100000)]
+        nested += [(b'{"a":', b"}", depth) for depth in (*range(975, 1000), 3000)]
+        for opening, closing, depth in nested:
+            reply = b'{"result":' + opening * depth + b"1" + closing * depth + b"}"
+            body = b'{"jsonrpc":"2.0","id":7,"method":"initialize"}'
+            with patch.object(airlock, "post", return_value=reply):
+                reader, writer = await asyncio.open_connection(LOOPBACK_HOST, server.bound_port)
+                writer.write((
+                    "POST /mcp HTTP/1.1\r\nContent-Type: application/json\r\n"
+                    f"CF-Access-Client-Id: {CF_ID}\r\nCF-Access-Client-Secret: {CF_SEC}\r\n"
+                    f"Authorization: Bearer {B_VAL}\r\nContent-Length: {len(body)}\r\n\r\n"
+                ).encode("latin-1") + body)
+                answer = await asyncio.wait_for(reader.read(), timeout=5)
+                writer.close()
+                await writer.wait_closed()
+            self.assertIn(answer.split()[1], (b"200", b"502") if depth < 1000 else (b"502",))
+            if depth >= 1000:
+                self.assertEqual(json.loads(answer.split(b"\r\n\r\n", 1)[1])["id"], 7)
+
     def test_malformed_upstream_reply(self) -> None:
         for method, params in (("initialize", {}), ("tools/list", {}), ("tools/call", {"name": "safe_read"})):
             with patch.object(airlock, "_post_upstream_json", side_effect=http.client.BadStatusLine("x")):
@@ -180,6 +203,49 @@ class Redaction(unittest.TestCase):
         ):
             self.gone(value, text)
 
+    def test_camel_case_secret_names(self) -> None:
+        for name in ("githubToken", "idToken", "myAccessToken", "ApiToken", "appSecret", "webhookSecret",
+                     "awsSecretAccessKey", "AWSSecretAccessKey", "myAPIKey", "oauth2Token", "userCredential"):
+            self.gone(PASSWORD, f"{name}={PASSWORD}")
+            text = json.dumps({name: PASSWORD, "keep": "visible"})
+            for _ in range(3):
+                self.gone(PASSWORD, text)
+                self.assertIn("visible", clean(text))
+                text = json.dumps(text)
+
+    def test_only_a_whole_flag_stays(self) -> None:
+        for flag in ("true", "False", "null"):
+            for text in (f"isPassword: {flag}", f'{{"hasSecret":{flag}}}', f"f(isPassword={flag})"):
+                self.assertEqual(clean(text), text)
+            for mark in ("-", "!", "/", "@", ".", '"', "'", ")", "\\n", "\\", "=", ":"):
+                self.gone(PASSWORD, f"userPassword={flag}{mark}{PASSWORD}")
+
+    def test_url_credentials(self) -> None:
+        for middle in ("\\t", "\\n", "\\\\r", "'", "80\\x", ":", "%40"):
+            self.gone(PASSWORD, f"https://user:pa{middle}{PASSWORD}@host.invalid/x")
+        token = "Qq7" * 8
+        for user in (token, "glpat-" + token):
+            self.gone(token, f"https://{user}@host.invalid/x")
+
+    def test_terminal_codes(self) -> None:
+        rng = random.Random(12)
+        for _ in range(1500):
+            params = "".join(rng.choice("0123456789;:?") for _ in range(rng.randrange(12))) + rng.choice("0123456789")
+            code = rng.choice((f"[{params}{rng.choice('mKHJhlABCD')}", "[0 q", "(B", "(0", "[K", "[m"))
+            code = rng.choice(("\x1b", "\\x1b", "\\u001b", "\\033", "\\e")) + code
+            if code[0] == "\x1b" and rng.random() < 0.5:
+                code = code.replace("\x1b", "%1B").replace("[", "%5B").replace("(", "%28").replace(";", "%3B")
+            for text in (GH, "password=" + PASSWORD, RFC1918_A):
+                self.gone(text.removeprefix("password="), code + text)
+        self.gone(GH, "\x9b31m" + GH)
+        self.assertEqual(clean("gh\ufdd0" + GH[2:]), "gh\ufffd" + GH[2:])  # never joined back together
+        self.assertEqual(clean("\x1b[31mred\x1b[0m \x1b(B"), "\x1b[31mred\x1b[0m \x1b(B")
+
+    def test_address_after_a_hex_label(self) -> None:
+        for label in ("db", "cafe", "facade", "a:db", "node-a"):
+            for value in ("fd00::1", "fe80::2", "::1", RFC1918_A):
+                self.assertEqual(clean(f"{label}:{value}"), f"{label}:[REDACTED:LAN_IP]")
+
     def test_ordinary_text_is_unchanged(self) -> None:
         for text in (
             "Basic configuration and Basic troubleshooting", "git ssh://git@host.invalid/repo",
@@ -187,7 +253,11 @@ class Redaction(unittest.TestCase):
             "risk-assessment\\nnext", "version 1.2.3.4.5", "std::vector at 12:30:45", "a: b",
             '{"note": "line\\nnext", "count": 2}',
             "nextPageToken: abc123", "?pageToken=abc&y=1", "hasSecret: false",
-            "http://h.invalid:80\\nops@example.invalid",
+            "http://h.invalid:80\\nops@example.invalid", "'http://h.invalid:80','ops@example.invalid'",
+            "ssh://deploy-user-production-01@host.invalid", "isPassword: false", '{"hasSecret":true}',
+            "nextToken=abc", "continuationToken: abc", "maxTokens: 4096", "tokenCount: 5",
+            "[ask-me-anything-about-things-2026]", "[0 ask-me-anything-about-things]",
+            "2001:db8:fd00::1", "2a02:fd00::1", "cafe::1", "ff02::1", "de:ad:be:ef:00:01",
         ):
             self.assertEqual(clean(text), text)
 
@@ -200,8 +270,12 @@ class DoctorOutput(unittest.TestCase):
             for fault in (http.client.BadStatusLine("\x1b[2J"), http.client.IncompleteRead(b"")):
                 with patch.object(mcp_name_doctor, "post", side_effect=fault):
                     self.assertTrue(mcp_name_doctor.validate_plugin_or_mcp_config(path, probe_live=True))
-            with patch.object(mcp_name_doctor, "post", return_value=b"[]"):
-                self.assertTrue(mcp_name_doctor.validate_plugin_or_mcp_config(path, probe_live=True))
+            for reply in (b"[]", b"[" * 100000):
+                with patch.object(mcp_name_doctor, "post", return_value=reply):
+                    self.assertTrue(mcp_name_doctor.validate_plugin_or_mcp_config(path, probe_live=True))
+            path.write_text("[" * 100000)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(mcp_name_doctor.main([str(path)]), 1)
 
     def test_terminal_controls_are_escaped(self) -> None:
         bad = "s\x1b]52;c;QQ\x07\x1b[2K\r\u202e\u009b\ud800"

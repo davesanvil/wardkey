@@ -12,6 +12,9 @@ All notable changes to `wardkey` are documented in this file.
 - Egress redaction covers values that follow escape sequences, quoted values in serialized JSON, more
   token and address formats, and credentials in URLs and Basic authorization values.
 - The doctor's text output escapes non-printing characters.
+- Egress redaction also covers camelCase secret names, more URL credentials, values that follow any common
+  terminal code, and IPv6 addresses after a hexadecimal label. Paging tokens and true/false flags stay readable.
+- Upstream replies that are nested too deeply are reported as upstream errors, and no longer stop the doctor.
 
 ## [0.1.0] - 2026-12-05
 
