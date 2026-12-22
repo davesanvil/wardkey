@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -80,6 +81,11 @@ class ToolNameFinding:
     reason: str
     suggested_server_key: str | None = None
     suggested_plugin_name: str | None = None
+
+
+def _printable(text: str) -> str:
+    """Show control and other non-printing characters as escapes, not to the terminal."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
 
 
 def read_json_nofollow(path: Path) -> dict[str, Any]:
@@ -330,7 +336,8 @@ def validate_plugin_or_mcp_config(
                 live_tools = probe_live_mcp_tools(server_spec["serverUrl"], headers=hdrs)
                 if live_tools:
                     tools_to_check = sorted(set(tools_to_check) | set(live_tools))
-            except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            except (urllib.error.URLError, http.client.HTTPException, AttributeError,
+                    TimeoutError, ValueError, OSError):
                 # Keep static catalog enforcement fail-closed even when listener is offline
                 pass
 
@@ -416,20 +423,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     findings: list[ToolNameFinding] = []
-    if args.scan_plugins_dir is not None:
-        findings.extend(scan_plugins_root(args.scan_plugins_dir, probe_live=args.probe_live))
-    if args.target is not None:
-        catalog = list(DEFAULT_SAMPLE_TOOLS) + list(args.extra_tools)
-        findings.extend(
-            validate_plugin_or_mcp_config(
-                Path(args.target),
-                tool_catalog=catalog,
-                probe_live=args.probe_live,
-            )
-        )
-
     if args.scan_plugins_dir is None and args.target is None:
         parser.error("provide either a target path or --scan-plugins-dir")
+
+    try:
+        if args.scan_plugins_dir is not None:
+            findings.extend(scan_plugins_root(args.scan_plugins_dir, probe_live=args.probe_live))
+        if args.target is not None:
+            catalog = list(DEFAULT_SAMPLE_TOOLS) + list(args.extra_tools)
+            findings.extend(
+                validate_plugin_or_mcp_config(
+                    Path(args.target),
+                    tool_catalog=catalog,
+                    probe_live=args.probe_live,
+                )
+            )
+    except (OSError, ValueError) as exc:
+        print(f"[agy-64char-doctor] ERROR: {_printable(str(exc))}", file=sys.stderr)
+        return 1
 
     report = summarize_findings(findings)
     if args.json:
@@ -453,7 +464,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         else ""
                     )
                 )
-            print(f"  VIOLATION: {v['constructed_name']} ({v['length']} chars): {v['reason']}{fix}")
+            line = f"  VIOLATION: {v['constructed_name']} ({v['length']} chars): {v['reason']}{fix}"
+            print(_printable(line))
 
     return 0 if report["ok"] else 1
 

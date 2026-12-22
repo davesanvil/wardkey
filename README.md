@@ -58,7 +58,7 @@ For a Pangolin tunnel, add `--ingress-mode pangolin` and set `PANGOLIN_TOKEN_ID`
 ## What a request passes through
 
 1. **Credentials.** The tunnel's service token and your bearer token both have to match.
-2. **Method.** Only the JSON-RPC methods in your policy. Batches are refused.
+2. **Method.** Only the JSON-RPC methods in your policy. Batches and repeated or case-variant keys are refused.
 3. **Tool.** On your list, and marked `readOnlyHint: true` and `destructiveHint: false` by the server. A missing hint counts as unsafe.
 4. **Answer.** Common token formats and private IPv4 addresses are redacted on the way out.
 
