@@ -42,6 +42,14 @@ _ESC = (
     r"|(?<=\\U[0-9a-fA-F]{8})|(?<=%[0-9a-fA-F]{2})"
     r"|(?<=[\[;][A-Za-z])|(?<=[\[;][0-9][A-Za-z])|(?<=[\[;][0-9]{2}[A-Za-z])|(?<=[\[;][0-9]{3}[A-Za-z])"
 )
+# Other terminal codes have no fixed length, which a lookbehind needs. While
+# scrubbing, a noncharacter marks where each one ends.
+_BREAK = "\ufdd0"
+_TERMINAL = re.compile(
+    r"(?:\[|%1[bB]%5[bB]|\x9b)(?:[0-9;:?]|%3[abfABF])*[0-9](?!(?i:auth))(?:[A-Za-z]| q)"
+    r"|(?:%1[bB]%5[bB]|\x9b)[HJKm]"
+    r"|(?:\x1b|\\(?:(?:x|u00)1[bB]|0?33|e)|%1[bB])(?:\(|%28)(?:0|B(?!earer|asic))"
+)
 _B = rf"(?:(?<![A-Za-z0-9])|{_ESC})"
 _GAP = r"(?:\s|\\+[nrt]|%20)"
 
@@ -57,7 +65,8 @@ _SCRUB_RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
         (_B + r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:GITHUB_TOKEN]"),
         (_B + r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED:GITHUB_TOKEN]"),
         # LLM / Cloud provider keys
-        (_B + r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{18,}", "[REDACTED:API_KEY]"),
+        # (but not the words in `[ask-me-anything-...`)
+        (_B + r"(?!(?<=[\[;][Aa])sk-[a-z]+-[a-z]+-)sk-(?:proj-|ant-)?[A-Za-z0-9_-]{18,}", "[REDACTED:API_KEY]"),
         (_B + r"xai-[A-Za-z0-9_-]{18,}", "[REDACTED:API_KEY]"),
         (_B + r"AIza[A-Za-z0-9_-]{30,}", "[REDACTED:API_KEY]"),
         # Authorization Bearer/Basic values (ignoring ${ENV_VAR} & [REDACTED:...])
@@ -70,8 +79,13 @@ _SCRUB_RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
             + _GAP + r"+)[A-Za-z0-9+/_=-]+",
             r"\1[REDACTED:TOKEN]",
         ),
-        # Passwords embedded in URLs
-        (r"(?:(?<=://)|(?<=:\\/\\/))[^/\s\"'?#:@]*:(?:[^/\s\"'?#\\]|\\(?![nrt]))*@", "[REDACTED:URL_CREDENTIALS]@"),
+        # Passwords embedded in URLs, but not `host:port` before a quote or a serialized line
+        # break; and long random-looking user names, which are usually tokens
+        (
+            r"(?:(?<=://)|(?<=:\\/\\/))(?:[^/\s\"'?#:@]*:(?![0-9]{1,5}(?:\\+[nrt]|'))[^/\s\"?#]*"
+            r"|(?=[^/\s\"'?#:@]*[0-9])(?=[^/\s\"'?#:@]*[A-Za-z0-9]{20})[^/\s\"'?#:@]+)@",
+            "[REDACTED:URL_CREDENTIALS]@",
+        ),
         (_B + r"(?:AKIA[A-Z0-9]{16}|ASIA[A-Z0-9]{16}(?![A-Z0-9]))", "[REDACTED:AWS]"),
         (_B + r"(?:xoxb-[A-Za-z0-9-]+|(?:xox[acdeoprs]|xapp)-[A-Za-z0-9%-]{8,})", "[REDACTED:SLACK]"),
         (_B + r"eyJ[\w-]*+(\.[\w-]+\.[\w-]*)?", lambda m: "[REDACTED:JWT]" if m[1] else m[0]),
@@ -81,12 +95,14 @@ _BASIC = re.compile(_B + r"(Basic" + _GAP + r"+)([A-Za-z0-9+/]{8,}={0,2})")
 
 _SECRET = r"(?:pass(?:word|wd)?|secret|token|api[_.-]?key|private[_.-]?key|credential)"
 _SECRET_KEY = re.compile(_SECRET, re.I)
-# The key may start a word or a camelCase compound; its quotes may be escaped.
-# The compounds are listed so that page tokens and `hasSecret` flags stay readable.
+# The key may start a word or end a camelCase name; its quotes may be escaped.
+# Paging tokens are not secrets, and neither is the value of a flag such as `hasSecret`.
 _CAMEL = (
-    r"(?-i:(?<=[A-Za-z])(?=Password|PASSWORD|Passwd|ApiKey|PrivateKey|ClientSecret)"
-    r"|(?<=refresh)(?=Token)|(?<=session)(?=Token)|(?<=auth)(?=Token)|(?<=api)(?=Token)|(?<=API)(?=Token))"
+    r"(?P<camel>(?-i:(?<=[A-Za-z0-9])(?=Password|PASSWORD|Passwd|PASSWD|Secret|Credential"
+    r"|A(?:pi|PI)[_-]?Key|Private[_-]?Key|(?<![Pp]age)(?<![Nn]ext)(?<![Ss]ync)(?<![Cc]ursor)"
+    r"(?<![Rr]esume)(?<![Cc]ontinuation)Token)))"
 )
+_FLAG = re.compile(r"""(?i)(?:true|false|null)[\\"')\]]*(?=[\s,;}]|\Z)""")  # the whole value, not a prefix
 _ASSIGN = re.compile(
     rf"(?i)(?:{_B}|{_CAMEL})(?:client|access|cloudflare)?[_-]?{_SECRET}"
     rf"""(?:(?:[_-]?access)?[_-]?key)?(?:\\+u0022|\\*["'])?{_GAP}*(?:[:=]|%3[ad]){_GAP}*"""
@@ -95,10 +111,26 @@ _OPEN_QUOTE = re.compile(r"""\\+u0022|\\*["']""")
 _SCHEME = re.compile(rf"(?i)(?:Bearer|Basic){_GAP}+")
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
 _V4 = re.compile(rf"(?:(?<![0-9])(?<![0-9]\.)|{_ESC})(?:[0-9]{{1,3}}\.){{3}}[0-9]{{1,3}}(?!\d)(?!\.\d)")
-_V6 = re.compile(rf"(?:(?<![a-fA-F0-9:])|{_ESC})[a-fA-F0-9]{{0,4}}:[a-fA-F0-9:.]{{1,44}}")
+_V6 = re.compile(rf"(?:(?<![a-fA-F0-9:])|(?<=[a-fA-F0-9]{{5}}:)|{_ESC})[a-fA-F0-9]{{0,4}}:[a-fA-F0-9:.]{{1,44}}")
 _ULA = ipaddress.IPv6Network("fc00::/7")
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _LAN = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def _private_tag(token: str) -> str:
+    if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}", token):
+        token = ".".join(str(int(part)) for part in token.split("."))  # drop zero padding
+    try:
+        addr = ipaddress.ip_address(token)
+    except ValueError:
+        return ""
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr in _CGNAT:
+            return "[REDACTED:TAILSCALE_IP]"
+        private = any(addr in net for net in _LAN)
+    else:
+        private = addr.ipv4_mapped is not None or addr in _ULA
+    return "[REDACTED:LAN_IP]" if private or addr.is_loopback or addr.is_link_local else ""
 
 
 def _address(match: re.Match[str]) -> str:
@@ -110,22 +142,14 @@ def _address(match: re.Match[str]) -> str:
     if token.endswith(":") and not token.endswith("::"):
         token = token[:-1]
     tail = match[0][len(label) + len(token):]
-    plain = token
-    if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}", token):
-        plain = ".".join(str(int(part)) for part in token.split("."))  # drop zero padding
-    try:
-        addr = ipaddress.ip_address(plain)
-    except ValueError:
-        return match[0]
-    if isinstance(addr, ipaddress.IPv4Address):
-        if addr in _CGNAT:
-            return label + "[REDACTED:TAILSCALE_IP]" + tail
-        private = any(addr in net for net in _LAN)
-    else:
-        private = addr.ipv4_mapped is not None or addr in _ULA
-    if private or addr.is_loopback or addr.is_link_local:
-        return label + "[REDACTED:LAN_IP]" + tail
-    return match[0]
+    while not (tag := _private_tag(token)):
+        # Global addresses start with 2 or 3, so a first group that starts with a
+        # letter may be a label such as `db:`.
+        head, _, rest = token.partition(":")
+        if not rest or not head[:1].isalpha():
+            return match[0]
+        label, token = f"{label}{head}:", rest
+    return label + tag + tail
 
 
 def _redact_fields(text: str) -> str:
@@ -134,6 +158,9 @@ def _redact_fields(text: str) -> str:
     while match := _ASSIGN.search(text, start):
         i = match.end()
         parts.append(text[start:i])
+        if match["camel"] is not None and _FLAG.match(text, i):
+            start = i
+            continue
         if opening := _OPEN_QUOTE.match(text, i):
             # `depth` backslashes before the quote: the value is serialized text.
             # Its closing quote has the same escaping level.
@@ -211,6 +238,7 @@ def _basic(match: re.Match[str]) -> str:
 
 
 def scrub_egress_text(text: str) -> str:
+    text = _TERMINAL.sub(rf"\g<0>{_BREAK}", text.replace(_BREAK, "\ufffd"))
     parts: list[str] = []
     start = 0
     inside = False
@@ -227,7 +255,7 @@ def scrub_egress_text(text: str) -> str:
     for pattern, replacement in _SCRUB_RULES:
         scrubbed = pattern.sub(replacement, scrubbed)
     scrubbed = _BASIC.sub(_basic, scrubbed)
-    return _V4.sub(_address, _V6.sub(_address, scrubbed))
+    return _V4.sub(_address, _V6.sub(_address, scrubbed)).replace(_BREAK, "")
 
 
 def scrub_egress(value: Any) -> Any:
@@ -852,10 +880,15 @@ class AirlockAsyncServer:
             )
             return
 
-        status, resp_obj = await asyncio.to_thread(
-            process_mcp_jsonrpc, parsed_json, self.config, headers
-        )
-        await self._send_json(writer, status, resp_obj)
+        try:
+            status, resp_obj = await asyncio.to_thread(
+                process_mcp_jsonrpc, parsed_json, self.config, headers
+            )
+            await self._send_json(writer, status, resp_obj)
+        except RecursionError:  # raised before anything is written
+            message = "Upstream reply is nested too deeply; a tool call may already have run"
+            await self._send_json(writer, 502, {"jsonrpc": "2.0", "id": parsed_json.get("id"),
+                                                "error": {"code": -32002, "message": message}})
 
 
 def build_config_from_env(allowlist_path: Path, upstream_url: str, ingress_mode: str) -> AirlockConfig:

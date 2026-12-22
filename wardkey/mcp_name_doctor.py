@@ -337,7 +337,7 @@ def validate_plugin_or_mcp_config(
                 if live_tools:
                     tools_to_check = sorted(set(tools_to_check) | set(live_tools))
             except (urllib.error.URLError, http.client.HTTPException, AttributeError,
-                    TimeoutError, ValueError, OSError):
+                    TimeoutError, ValueError, OSError, RecursionError):
                 # Keep static catalog enforcement fail-closed even when listener is offline
                 pass
 
@@ -438,7 +438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     probe_live=args.probe_live,
                 )
             )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         print(f"[agy-64char-doctor] ERROR: {_printable(str(exc))}", file=sys.stderr)
         return 1
 
